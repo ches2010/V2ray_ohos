@@ -8,6 +8,32 @@ import { RuntimeStore } from '../core/RuntimeStore';
 const LOG_LEVELS: string[] = ['debug', 'info', 'warning', 'error'];
 const LOG_LABELS: string[] = ['debug（最详细）', 'info', 'warning（推荐）', 'error（最简）'];
 
+// 退出后重新进入设置页时，两个下载回调可能共用同一个 .part 文件。
+let geoWrites: Promise<void> = Promise.resolve();
+
+async function saveGeo(dir: string, name: string, buf: ArrayBuffer): Promise<void> {
+  try {
+    if (!(await fs.access(dir))) {
+      await fs.mkdir(dir, true);
+    }
+  } catch (e) {
+    await fs.mkdir(dir, true);
+  }
+  let temporary: string = dir + '/' + name + '.part';
+  let file: fs.File = await fs.open(temporary,
+    fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  try {
+    let count: number = await fs.write(file.fd, buf);
+    if (count !== buf.byteLength) {
+      throw new Error('Geo 数据未完整写入');
+    }
+    await fs.fsync(file.fd);
+  } finally {
+    await fs.close(file.fd);
+  }
+  await fs.rename(temporary, dir + '/' + name);
+}
+
 /** 设置页（对应 v2rayNG SettingsActivity：路由分流 / Mux / 嗅探 / 日志 / Geo 数据） */
 @Entry
 @Component
@@ -75,32 +101,15 @@ struct SettingsPage {
       expectDataType: http.HttpDataType.ARRAY_BUFFER,
       connectTimeout: 20000,
       readTimeout: 180000
-    }).then((res: http.HttpResponse) => {
-      let buf = res.result as ArrayBuffer;
+    }).then(async (res: http.HttpResponse): Promise<void> => {
+      let buf: ArrayBuffer = res.result as ArrayBuffer;
       if (res.responseCode !== 200 || typeof res.result === 'string' || buf.byteLength < 1024) {
         throw new Error('Geo 下载返回错误或空数据，不覆盖现有文件');
       }
-      let dir = this.assetsDir();
-      try {
-        if (!fs.accessSync(dir)) {
-          fs.mkdirSync(dir, true);
-        }
-      } catch (e) {
-        fs.mkdirSync(dir, true);
-      }
-      let temporary: string = dir + '/' + name + '.part';
-      let file: fs.File = fs.openSync(temporary,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        let count: number = fs.writeSync(file.fd, buf);
-        if (count !== buf.byteLength) {
-          throw new Error('Geo 数据未完整写入');
-        }
-        fs.fsyncSync(file.fd);
-      } finally {
-        fs.closeSync(file.fd);
-      }
-      fs.renameSync(temporary, dir + '/' + name);
+      let dir: string = this.assetsDir();
+      let write: Promise<void> = geoWrites.then(() => saveGeo(dir, name, buf));
+      geoWrites = write.catch(() => {});
+      await write;
       promptAction.showToast({ message: name + ' 下载完成（' + Math.round(buf.byteLength / 1024) + ' KB）' });
       this.downloading = '';
       this.checkGeo();
